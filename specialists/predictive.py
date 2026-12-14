@@ -48,3 +48,45 @@ def rank_records_by_risk(member, top_k=5, month=None):
     return {"member": member, "month": month, "considered": len(idx),
             "records": [{"record_id": c.ids[i], "probability": round(float(probs[i]), 3), "band": M.band(float(probs[i]), m["threshold_high_risk"])} for i in top],
             "high_risk_share": round(float((probs[idx] >= m["threshold_high_risk"]).mean()), 3) if idx else None}
+
+
+# --- Team 3 predictive
+@T.tool("federation_baselines", "Per-member accuracy of local-only, FedAvg and centralized models on the neutral set, and the gain from federating. Read from the last run of run_federation.py --baselines.",
+        T.obj_schema({}), kind="read")
+def federation_baselines():
+    import json
+    from pathlib import Path
+    p = Path(__file__).resolve().parents[1] / "artifacts" / "federation_baselines.json"
+    if not p.exists():
+        return {"error": "no baselines yet: run python run_federation.py --baselines"}
+    b = json.loads(p.read_text())
+    m = b["members"]
+    b["largest_gain"] = max(m, key=lambda r: r["gain"])["member"]
+    b["largest_loss"] = min(m, key=lambda r: r["gain"])["member"]
+    return b
+
+
+@T.tool("calibration_check", "Does the federated model's predicted rate match the actual rate for one member's population (neutral evaluation rows)? Optionally split by a yes/no feature such as lives_alone.",
+        T.obj_schema({"member": ("string", "member name"), "split_by": ("string", "optional yes/no feature, for example lives_alone")}, required=["member"]), kind="analyze")
+def calibration_check(member, split_by=None):
+    # Added for Step 3 (written with Claude's help). Uses the coordinator's neutral evaluation rows for that member only.
+    w = D.world()
+    k = [c.name for c in w.clients].index(member)
+    X, y = w.test_for(k)
+    m = _m()
+    p = 1 / (1 + np.exp(-(X @ np.array(m["weights"]) + m["bias"])))
+
+    def summary(mask):
+        return {"rows": int(mask.sum()), "actual_rate": round(float(y[mask].mean()), 3), "predicted_rate": round(float(p[mask].mean()), 3),
+                "flagged_high": round(float((p[mask] >= m["threshold_high_risk"]).mean()), 3)}
+
+    out = {"member": member, "overall": summary(np.ones(len(y), dtype=bool))}
+    if split_by:
+        if split_by not in w.features:
+            return {"error": f"{split_by} is not a feature"}
+        mean, sd = m["human_units_mean_sd"][split_by]
+        raw = np.round(X[:, w.features.index(split_by)] * sd + mean)
+        out["split_by"] = split_by
+        out["groups"] = {f"{split_by}=1": summary(raw == 1), f"{split_by}=0": summary(raw == 0)}
+    out["reading"] = "Predicted far from actual means the shared model does not fit this member (or this group) well."
+    return out
